@@ -1,0 +1,51 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+body{font-family:sans-serif;margin:0;padding:12px;background:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000)}
+section{border:1px solid #8884;border-radius:12px;padding:12px;margin-bottom:12px}
+input,textarea,button{font:inherit;box-sizing:border-box;width:100%;padding:10px;margin-top:8px;border-radius:8px;border:1px solid #8886}
+button{border:0;background:var(--tg-theme-button-color,#2481cc);color:var(--tg-theme-button-text-color,#fff)}
+[hidden]{display:none}
+</style>
+<h3>Admin Panel</h3><p id="stats"></p><button onclick="load()">Refresh</button>
+<section><b>Pending UPI</b><div id="deposits"></div></section>
+<section><b>Open orders</b><div id="orders"></div></section>
+<section><b>User</b><input id="uid" inputmode="numeric" placeholder="User ID"><button onclick="user('user')">View</button>
+<input id="amount" placeholder="Amount USD (-2 to deduct)"><button onclick="user('balance')">Change balance</button>
+<textarea id="text" placeholder="Message"></textarea><button onclick="user('message')">Send message</button>
+<button onclick="user('ban')">Ban</button><button onclick="user('unban')">Unban</button><pre id="info"></pre></section>
+<section><b>Settings</b> (price and max cost in cents, switches 1 or 0)<div id="settings"></div></section>
+<section><b>Coupons</b> (0 uses removes)<div id="coupons"></div><input id="code" placeholder="Code">
+<input id="percent" type="number" placeholder="Discount %"><input id="uses" type="number" placeholder="Max uses">
+<button onclick="act('coupon',{code:val('code'),percent:val('percent'),uses:val('uses')})">Save coupon</button></section>
+<section><b>Broadcast</b><textarea id="cast"></textarea><button onclick="ask('Send to all users?',()=>act('broadcast',{text:val('cast')}))">Send</button>
+<button onclick="act('backup')">Database backup</button></section>
+<script>
+const tg=window.Telegram.WebApp,$=id=>document.getElementById(id),val=id=>$(id).value;tg.ready();tg.expand();
+let busy=false;
+const say=m=>tg.showAlert(m),ask=(m,f)=>tg.showConfirm(m,ok=>ok&&f());
+async function call(name,body={}){
+  if(busy)return;busy=true;
+  try{const r=await fetch('/api/admin/'+name,{method:'POST',headers:{'Content-Type':'application/json','X-Init-Data':tg.initData},body:JSON.stringify(body)});
+    const j=await r.json();if(j.error){say(j.error);return}return j}
+  catch(e){say('Network error')}finally{busy=false}
+}
+function add(box,tag,text){const e=document.createElement(tag);e.textContent=text;$(box).append(e);return e}
+function btn(box,label,f){add(box,'button',label).onclick=f}
+async function act(n,b){const j=await call(n,b);if(j){say(j.ok);await load()}}
+async function user(n){const run=async()=>{const j=await call(n,{uid:val('uid'),amount:val('amount'),text:val('text')});if(j)$('info').textContent=j.ok};
+  n==='balance'||n==='ban'?ask(`${n} for user ${val('uid')} ${n==='balance'?val('amount'):''}?`,run):run()}
+async function load(){
+  const j=await call('data');if(!j)return;$('stats').textContent=j.stats;
+  for(const k of['deposits','orders','settings','coupons'])$(k).textContent='';
+  for(const[id,uid,inr,upi,utr]of j.deposits){add('deposits','p',`#${id} ₹${inr} | User ${uid} | ${upi} | UTR ${utr}`);
+    for(const ok of[true,false])btn('deposits',(ok?'Approve #':'Decline #')+id,()=>ask(`${ok?'Approve':'Decline'} ₹${inr}, UTR ${utr}?`,()=>act('deposit',{id,ok})))}
+  for(const[id,uid,d,e,s]of j.orders){add('orders','p',`#${id} ${d} | ${e} | User ${uid} | ${s}`);
+    for(const[action,label]of s==='pending'?[['ook','Success'],['ono','Reject + Refund']]:[['odone','Mark completed']])
+      btn('orders',`${label} #${id}`,()=>ask(`${label} #${id}?`,()=>act('order',{id,action})))}
+  for(const[k,v]of Object.entries(j.settings)){add('settings','p',k);const i=add('settings','textarea',v);i.rows=1;
+    btn('settings','Save '+k,()=>act('setting',{key:k,value:i.value}))}
+  for(const[c,p,m]of j.coupons)add('coupons','p',`${c}: ${p}% off, max ${m}`)
+}
+load();
+</script>

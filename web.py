@@ -20,7 +20,7 @@ def user_id(init_data, token):
         return None
 
 
-async def start(app, b):
+async def start(app, b, extra):
     async def page(_):
         return web.FileResponse(Path(__file__).with_name("index.html"))
 
@@ -90,17 +90,17 @@ async def start(app, b):
                 ok = b.db.execute("UPDATE orders SET status='completed' WHERE id=? AND uid=? "
                                   "AND status='delivered'", (int(j["id"]), uid)).rowcount
             if ok:
-                await b.notify(app.bot, b.OWNER, f"Order #{int(j['id'])}: buyer accepted.")
+                await b.notify_owner(f"Order #{int(j['id'])}: buyer accepted.")
             return {"ok": "Order completed."} if ok else {"error": "Cannot accept this order."}
         if name == "support":
             text = str(j["text"]).strip()[:1000]
-            sent = text and await b.notify(
-                app.bot, b.OWNER, f"Support message from {uid}:\n\n{text}\n\nReply with: /reply {uid} your message")
+            sent = text and await b.notify_owner(f"Support message from {uid}:\n\n{text}")
             return {"ok": "Sent to support."} if sent else {"error": "Could not send."}
         return {"error": "Unknown action."}
 
     server = web.Application()
     server.add_routes([web.get("/", page), web.post("/api/{name}", api)])
+    extra(server)
     runner = web.AppRunner(server)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080"))).start()
