@@ -310,10 +310,19 @@ async def start(u: Update, c):
     c.user_data.clear()
     if msg := blocked(uid):
         return await u.message.reply_text(msg)
-    # removes the old bottom keyboard for existing users
-    await u.message.reply_text("Welcome!", reply_markup=ReplyKeyboardRemove())
+    # first message also removes the old bottom keyboard
     await u.message.reply_text(
-        f".cv domains for {usd(int(get('price')))} (1 year)\nWallet: {usd(bal)}",
+        f"👋 Hi {u.effective_user.first_name}, welcome to Take Your .CV!",
+        reply_markup=ReplyKeyboardRemove())
+    await u.message.reply_text(
+        "🌐 Own your name online with a domain like yourname.cv\n\n"
+        f"💲 Price: {usd(int(get('price')))} for 1 year\n"
+        f"💰 Your wallet: {usd(bal)}\n\n"
+        "How it works:\n"
+        "1️⃣ Add funds\n"
+        "2️⃣ Search your name\n"
+        "3️⃣ Place your order with your email\n\n"
+        "Choose an option below 👇",
         reply_markup=MENU)
 
 
