@@ -221,7 +221,7 @@ async def place_order(bot, uid, d, e, code=""):
                  f"Coupon: {code or '-'}\nBuy and transfer the domain, then tap Success.",
                  KB([[Btn("Success", callback_data=f"ook:{oid}"),
                       Btn("Reject + Refund", callback_data=f"ono:{oid}")]]))
-    return oid, f"Order #{oid} placed."
+    return oid, f"Order #{oid} placed.\nAfter delivery, you must accept the domain on ola.cv using {e}."
 
 
 def new_deposit(uid, amt):

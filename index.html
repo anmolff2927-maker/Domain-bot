@@ -21,6 +21,7 @@ button{border:0;background:var(--tg-theme-button-color,#2481cc);color:var(--tg-t
 <section><b>Terms</b><p id="terms"></p></section>
 <script>
 const tg=window.Telegram.WebApp,$=id=>document.getElementById(id);tg.ready();tg.expand();
+if(!tg.initData)document.body.textContent='Please open this from Telegram.';
 let domain,dep,pid,busy=false;
 const say=m=>tg.showAlert?tg.showAlert(m):alert(m);
 async function call(name,body={}){

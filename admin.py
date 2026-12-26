@@ -40,7 +40,8 @@ async def decide_order(b, bot, oid, action):
             b.db.execute("UPDATE users SET bal=bal+? WHERE id=?", (price, user))
             b.db.execute("DELETE FROM coupon_uses WHERE oid=?", (oid,))
     if action == "ook":
-        await b.notify(bot, user, f"{d} has been transferred to {e}. Check your email, then accept.",
+        await b.notify(bot, user, f"{d} has been sent to {e}.\n👉 Accept it on https://ola.cv using this email, "
+                       "then tap the button below.",
                        KB([[Btn("Received, Accept", callback_data=f"accept:{oid}")]]))
     elif action == "ono":
         await b.notify(bot, user, f"Your order for {d} was rejected. {b.usd(price)} refunded.")
