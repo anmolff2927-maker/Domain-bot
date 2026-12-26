@@ -108,6 +108,8 @@ def routes(server, b, main, panel):
                 ids = v.split()
                 valid = len(ids) <= 5 and all(re.fullmatch(r"[\w.\-]+@[A-Za-z]+", i) for i in ids)
                 v = "\n".join(ids)
+            elif k == "channel":
+                valid = v == "" or bool(re.fullmatch(r"@[A-Za-z]\w{3,31}", v))
             else:
                 valid = k == "terms" and 0 < len(v) <= 3500
             if not valid:

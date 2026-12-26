@@ -8,7 +8,7 @@ import web
 import admin
 from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup as KB, ReplyKeyboardRemove, WebAppInfo, MenuButtonWebApp
 from telegram.error import TelegramError
-from telegram.ext import (Application, CommandHandler, MessageHandler,
+from telegram.ext import (Application, CommandHandler, MessageHandler, TypeHandler, ApplicationHandlerStop,
                           CallbackQueryHandler, ContextTypes, filters)
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -21,7 +21,7 @@ DEFAULTS = {
     "price": "350",        # selling price in cents
     "rate": "101",         # INR per 1 USD for UPI
     "max_cost": "1000",    # max NameSilo cost in cents
-    "upi_ids": "", "upi": "1", "crypto": "1", "maintenance": "0",
+    "upi_ids": "", "channel": "", "upi": "1", "crypto": "1", "maintenance": "0",
     "terms": "Domains are registered for 1 year. Renewal is not included. "
              "Rejected orders are refunded to your wallet.",
 }
@@ -92,6 +92,39 @@ async def notify(bot, chat_id, text, markup=None):
         return True
     except TelegramError:
         return False
+
+
+# ---------- force join ----------
+async def joined(bot, uid):
+    channel = get("channel")
+    if not channel:
+        return True
+    try:
+        m = await bot.get_chat_member(channel, uid)
+    except TelegramError:
+        return True  # bot is not admin or wrong username: do not lock everyone out
+    return m.status in ("member", "administrator", "creator") or bool(getattr(m, "is_member", False))
+
+
+async def gate(u: Update, c):
+    """Runs before every other handler."""
+    chat, user, q = u.effective_chat, u.effective_user, u.callback_query
+    if not user or not chat or chat.type != "private":
+        return
+    if await joined(c.bot, user.id):
+        if q and q.data == "joined":
+            await q.answer()
+            await q.edit_message_text("✅ Thanks for joining! Choose an option below 👇", reply_markup=MENU)
+            raise ApplicationHandlerStop
+        return
+    if q:
+        await q.answer("Please join the channel first.", show_alert=True)
+    if not q or q.data != "joined":
+        await c.bot.send_message(
+            user.id, "📢 Please join our channel to use this bot.",
+            reply_markup=KB([[Btn("📢 Join Channel", url=f"https://t.me/{get('channel')[1:]}")],
+                             [Btn("✅ I have joined", callback_data="joined")]]))
+    raise ApplicationHandlerStop
 
 
 # ---------- external APIs ----------
@@ -468,6 +501,7 @@ async def on_start(app):
 app = Application.builder().token(TOKEN).post_init(on_start).build()
 for cmd, fn in (("start", start), ("add", add), ("terms", terms)):
     app.add_handler(CommandHandler(cmd, fn, filters=filters.ChatType.PRIVATE))
+app.add_handler(TypeHandler(Update, gate), group=-1)
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, text))
 app.add_handler(CallbackQueryHandler(button))
 app.run_polling()

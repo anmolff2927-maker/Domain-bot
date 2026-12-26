@@ -30,6 +30,8 @@ async def start(app, b, extra):
             return web.json_response({"error": "Open this from Telegram."}, status=401)
         if msg := b.blocked(uid):
             return web.json_response({"error": msg})
+        if not await b.joined(app.bot, uid):
+            return web.json_response({"error": "Please join our channel first. Send /start to the bot."})
         try:
             j = await req.json()
             out = await handle(req.match_info["name"], uid, j)
