@@ -1,5 +1,5 @@
 # .cv domain selling bot (Railway)
-# Variables: BOT_TOKEN, OWNER_ID, NAMESILO_KEY, OXAPAY_KEY, ZAPUPI_KEY
+# Variables: BOT_TOKEN, OWNER_ID, NAMESILO_KEY, OXAPAY_KEY
 # Volume mount /data, start command: python cv_domain_bot.py
 # Owner panel: /admin
 import os, re, sqlite3, secrets, asyncio
@@ -13,13 +13,12 @@ TOKEN = os.environ["BOT_TOKEN"]
 OWNER = int(os.environ["OWNER_ID"])
 NAMESILO = os.environ["NAMESILO_KEY"]
 OXAPAY = os.environ["OXAPAY_KEY"]
-ZAPUPI = os.environ["ZAPUPI_KEY"]
 
 DEFAULTS = {
     "price": "350",        # selling price in cents
     "rate": "101",         # INR per 1 USD for UPI
     "max_cost": "1000",    # max NameSilo cost in cents
-    "upi": "1", "crypto": "1", "maintenance": "0",
+    "upi_ids": "", "upi": "1", "crypto": "1", "maintenance": "0",
     "terms": "Domains are registered for 1 year. Renewal is not included. "
              "Rejected orders are refunded to your wallet.",
 }
@@ -40,6 +39,9 @@ CREATE TABLE IF NOT EXISTS banned(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, uid INTEGER, cents INTEGER,
   at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS deposits(id INTEGER PRIMARY KEY, uid INTEGER, upi TEXT,
+  cents INTEGER, inr INTEGER, utr TEXT, msg INTEGER, status TEXT DEFAULT 'waiting');
+CREATE UNIQUE INDEX IF NOT EXISTS utr_once ON deposits(utr) WHERE status!='declined';
 """)
 
 
@@ -106,33 +108,36 @@ async def is_available(domain):
         return None
 
 
-async def create_payment(gateway, pid, cents, inr):
-    """Returns (payment_url, track_id)."""
+async def create_payment(pid, cents):
+    """Crypto invoice. Returns (payment_url, track_id)."""
     async with httpx.AsyncClient(timeout=20) as c:
-        if gateway == "oxa":
-            r = await c.post("https://api.oxapay.com/v1/payment/invoice",
-                             headers={"merchant_api_key": OXAPAY},
-                             json={"amount": cents / 100, "currency": "USD", "lifetime": 30,
-                                   "under_paid_coverage": 0, "order_id": pid})
-            data = r.json()["data"]
-            return data["payment_url"], str(data["track_id"])
-        r = await c.post("https://pay.zapupi.com/api/create-order",
-                         json={"zap_key": ZAPUPI, "order_id": pid, "amount": inr})
-        return r.json()["payment_url"], pid
+        r = await c.post("https://api.oxapay.com/v1/payment/invoice",
+                         headers={"merchant_api_key": OXAPAY},
+                         json={"amount": cents / 100, "currency": "USD", "lifetime": 30,
+                               "under_paid_coverage": 0, "order_id": pid})
+        data = r.json()["data"]
+        return data["payment_url"], str(data["track_id"])
 
 
-async def is_paid(gateway, track, cents, inr):
+async def is_paid(track, cents):
     async with httpx.AsyncClient(timeout=20) as c:
-        if gateway == "oxa":
-            r = await c.get(f"https://api.oxapay.com/v1/payment/{track}",
-                            headers={"merchant_api_key": OXAPAY})
-            d = r.json()["data"]
-            return str(d["status"]).lower() == "paid" and float(d["amount"]) >= cents / 100
-        r = await c.post("https://pay.zapupi.com/api/order-status",
-                         json={"zap_key": ZAPUPI, "order_id": track})
-        body = r.json()
-        d = body.get("data", body)
-        return str(d["status"]).lower() == "success" and float(d["amount"]) >= inr
+        r = await c.get(f"https://api.oxapay.com/v1/payment/{track}",
+                        headers={"merchant_api_key": OXAPAY})
+        d = r.json()["data"]
+        return str(d["status"]).lower() == "paid" and float(d["amount"]) >= cents / 100
+
+
+async def late_notice(bot, dep, delay=300):
+    await asyncio.sleep(delay)
+    row = one("SELECT uid,msg FROM deposits WHERE id=? AND status='pending'", dep)
+    if row:
+        try:
+            await bot.edit_message_text(
+                "Your payment is not confirmed yet. It is still pending, so please do not pay again. "
+                "Contact admin using the Support button.", chat_id=row[0], message_id=row[1],
+                reply_markup=MENU)
+        except TelegramError:
+            pass
 
 
 # ---------- user commands ----------
@@ -218,6 +223,31 @@ async def text(u: Update, c):
         return await u.message.reply_text(msg)
     balance(uid)
 
+    if step == "utr":
+        if not re.fullmatch(r"\d{12}", raw):
+            return await u.message.reply_text("Send the 12 digit UTR number only.")
+        dep = c.user_data.get("dep")
+        try:
+            with db:
+                ok = db.execute("UPDATE deposits SET utr=?, status='pending' "
+                                "WHERE id=? AND uid=? AND status='waiting'", (raw, dep, uid)).rowcount
+        except sqlite3.IntegrityError:
+            return await u.message.reply_text("This UTR has already been submitted.")
+        c.user_data.clear()
+        if not ok:
+            return
+        wait = await u.message.reply_text("⏳ Processing... your payment is being verified.")
+        with db:
+            db.execute("UPDATE deposits SET msg=? WHERE id=?", (wait.message_id, dep))
+        upi, inr, cents = one("SELECT upi,inr,cents FROM deposits WHERE id=?", dep)
+        await notify(c.bot, OWNER,
+                     f"UPI deposit #{dep}\nUser: {uid}\nAmount: ₹{inr} ({usd(cents)})\n"
+                     f"UPI ID: {upi}\nUTR: {raw}\nCheck your bank before approving.",
+                     KB([[Btn("Approve", callback_data=f"dok:{dep}"),
+                          Btn("Decline", callback_data=f"dno:{dep}")]]))
+        c.application.create_task(late_notice(c.bot, dep))
+        return
+
     if step == "support":
         c.user_data.pop("step")
         sent = await notify(c.bot, OWNER, f"Support message from {uid}:\n\n{raw[:3500]}\n\n"
@@ -267,6 +297,7 @@ def menu():
         [b("🚫 Ban", "ban"), b("✅ Unban", "unban")],
         [b("💲 Price", "price"), b("₹ UPI rate", "rate")],
         [b("Max cost", "max_cost"), b("📝 Terms", "terms")],
+        [b("🏦 UPI IDs", "upi_ids"), b("⏳ Pending UPI", "deps")],
         [b(f"UPI: {flag('upi')}", "t_upi"), b(f"Crypto: {flag('crypto')}", "t_crypto")],
         [b(f"Maintenance: {flag('maintenance')}", "t_maintenance")],
         [b("📢 Broadcast", "cast"), b("💾 Backup", "backup")],
@@ -283,6 +314,7 @@ PROMPTS = {
     "rate": "Send the new INR rate per 1 USD (whole number)",
     "max_cost": "Send the max NameSilo cost in USD you will accept",
     "terms": "Send the new terms text",
+    "upi_ids": "Send 1 to 5 UPI IDs, one per line. This replaces the old list.",
     "cast": "Send the broadcast message",
 }
 
@@ -373,6 +405,11 @@ async def admin_input(u, c, raw):
         if not re.fullmatch(r"[1-9]\d{1,3}", raw):
             return await reply("Invalid rate.")
         put(key, raw)
+    elif key == "upi_ids":
+        ids = raw.split()
+        if len(ids) > 5 or not all(re.fullmatch(r"[\w.\-]+@[A-Za-z]+", i) for i in ids):
+            return await reply("Invalid. Send up to 5 valid UPI IDs.")
+        put(key, "\n".join(ids))
     elif key == "terms":
         put(key, raw[:3500])
     await reply("Saved.", reply_markup=menu())
@@ -413,15 +450,24 @@ async def admin_button(q, c, key):
             sent += await notify(c.bot, uid, data[1])
             await asyncio.sleep(0.05)
         return await send(f"Broadcast sent to {sent} users.")
+    if key == "deps":
+        rows = db.execute("SELECT id,uid,inr,upi,utr FROM deposits WHERE status='pending' "
+                          "ORDER BY id LIMIT 10").fetchall()
+        for dep, uid, inr, upi, utr in rows:
+            await send(f"UPI deposit #{dep}\nUser: {uid}\nAmount: ₹{inr}\nUPI ID: {upi}\nUTR: {utr}",
+                       reply_markup=KB([[Btn("Approve", callback_data=f"dok:{dep}"),
+                                         Btn("Decline", callback_data=f"dno:{dep}")]]))
+        return None if rows else await send("No pending UPI deposits.")
     if key == "stats":
         users, wallets = one("SELECT COUNT(*), COALESCE(SUM(bal),0) FROM users")
         done, sales = one("SELECT COUNT(*), COALESCE(SUM(price),0) FROM orders "
                           "WHERE status IN ('delivered','completed')")
         pending = one("SELECT COUNT(*) FROM orders WHERE status='pending'")[0]
         deposits = one("SELECT COALESCE(SUM(cents),0) FROM payments WHERE status='paid'")[0]
+        deposits += one("SELECT COALESCE(SUM(cents),0) FROM deposits WHERE status='approved'")[0]
         manual = one("SELECT COALESCE(SUM(cents),0) FROM ledger")[0]
         return await send(f"Users: {users}\nWallet total: {usd(wallets)}\n"
-                          f"Gateway deposits: {usd(deposits)}\nManual adjustments: {usd(manual)}\n"
+                          f"Deposits: {usd(deposits)}\nManual adjustments: {usd(manual)}\n"
                           f"Delivered orders: {done}\nSales: {usd(sales)}\nPending orders: {pending}")
     if key == "orders":
         rows = db.execute("SELECT id,uid,domain,email,status FROM orders "
@@ -476,27 +522,42 @@ async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
         c.user_data.pop("step", None)
         return await ask_method(q.message, int(num))
 
-    if action in ("zap", "oxa"):
-        if get("upi" if action == "zap" else "crypto") != "1":
+    if action == "zap":
+        ids = get("upi_ids").split()
+        if get("upi") != "1" or not ids:
+            return await q.edit_message_text("UPI is not available right now.")
+        upi = secrets.choice(ids)
+        inr = int(num) * int(get("rate"))
+        balance(uid)
+        with db:
+            dep = db.execute("INSERT INTO deposits(uid,upi,cents,inr) VALUES(?,?,?,?)",
+                             (uid, upi, int(num) * 100, inr)).lastrowid
+        c.user_data.clear()
+        c.user_data.update(step="utr", dep=dep)
+        return await q.edit_message_text(
+            f"Pay ₹{inr} to this UPI ID:\n<code>{upi}</code>\n\n"
+            "After paying, send the 12 digit UTR number here.", parse_mode="HTML")
+
+    if action == "oxa":
+        if get("crypto") != "1":
             return await q.edit_message_text("This payment method is disabled.")
         cents = int(num) * 100
-        inr = int(num) * int(get("rate")) if action == "zap" else 0
         pid = f"cv{uid}{secrets.token_hex(4)}"
         try:
-            url, track = await create_payment(action, pid, cents, inr)
+            url, track = await create_payment(pid, cents)
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return await q.edit_message_text("Could not create a payment link. Try again later.")
         balance(uid)
         with db:
             db.execute("INSERT INTO payments(id,uid,gateway,cents,inr,track) VALUES(?,?,?,?,?,?)",
-                       (pid, uid, action, cents, inr, track))
+                       (pid, uid, action, cents, 0, track))
         return await q.edit_message_text(
-            (f"Pay ₹{inr}. " if inr else "") + "After paying, tap 'Check'.",
+            "After paying, tap 'Check'.",
             reply_markup=KB([[Btn("Pay", url=url)], [Btn("Check", callback_data=f"chk:{pid}")]]))
 
     if action == "chk":
-        row = one("SELECT gateway,track,cents,inr FROM payments "
-                  "WHERE id=? AND uid=? AND status='pending'", num, uid)
+        row = one("SELECT track,cents FROM payments "
+                  "WHERE id=? AND uid=? AND gateway='oxa' AND status='pending'", num, uid)
         if not row:
             return
         try:
@@ -509,7 +570,7 @@ async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
             ok = db.execute("UPDATE payments SET status='paid' WHERE id=? AND status='pending'",
                             (num,)).rowcount
             if ok:
-                db.execute("UPDATE users SET bal=bal+? WHERE id=?", (row[2], uid))
+                db.execute("UPDATE users SET bal=bal+? WHERE id=?", (row[1], uid))
         return await q.edit_message_text(f"Funds added. Wallet: {usd(balance(uid))}")
 
     if action == "buy":
@@ -553,6 +614,25 @@ async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
     if uid != OWNER:
         return
+    if action in ("dok", "dno"):
+        with db:
+            ok = db.execute("UPDATE deposits SET status=? WHERE id=? AND status='pending'",
+                            ("approved" if action == "dok" else "declined", num)).rowcount
+            if not ok:
+                return
+            user, cents, msg_id, utr = one("SELECT uid,cents,msg,utr FROM deposits WHERE id=?", num)
+            if action == "dok":
+                db.execute("UPDATE users SET bal=bal+? WHERE id=?", (cents, user))
+        note = (f"✅ Payment successful. {usd(cents)} added. Wallet: {usd(balance(user))}"
+                if action == "dok" else
+                f"❌ Payment with UTR {utr} was declined. If you paid, contact admin via Support.")
+        try:
+            await c.bot.edit_message_text(note, chat_id=user, message_id=msg_id, reply_markup=MENU)
+        except TelegramError:
+            pass
+        await notify(c.bot, user, note)  # edits do not send a notification
+        return await q.edit_message_text(
+            q.message.text + ("\n\n✔ Approved" if action == "dok" else "\n\n✖ Declined"))
     if action == "odone":
         with db:
             ok = db.execute("UPDATE orders SET status='completed' WHERE id=? AND status='delivered'",
