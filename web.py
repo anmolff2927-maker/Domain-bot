@@ -69,6 +69,8 @@ async def start(app, b, extra):
             if not b.re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", email):
                 return {"error": "Invalid email."}
             oid, msg = await b.place_order(app.bot, uid, d, email, code)
+            if oid:
+                await b.notify(app.bot, uid, "✅ " + msg)
             return {"ok": msg} if oid else {"error": msg}
         if name in ("upi", "crypto"):
             amt = int(j["amount"])

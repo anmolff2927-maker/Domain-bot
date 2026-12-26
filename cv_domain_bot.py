@@ -369,7 +369,6 @@ async def start(u: Update, c):
         reply_markup=ReplyKeyboardRemove())
     await u.message.reply_text(
         "🌐 Own your name online with a domain like yourname.cv\n\n"
-        f"💲 Price: {usd(int(get('price_min')))} to {usd(int(get('price_max')))} for 1 year\n"
         f"💰 Your wallet: {usd(bal)}\n\n"
         "How it works:\n"
         "1️⃣ Add funds\n"

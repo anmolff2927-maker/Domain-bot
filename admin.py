@@ -4,7 +4,7 @@ from pathlib import Path
 from aiohttp import web
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as KB, WebAppInfo, MenuButtonWebApp
 from telegram.error import TelegramError
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, filters
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 import web as site
 
 TOKEN = os.environ["ADMIN_BOT_TOKEN"]
@@ -48,13 +48,105 @@ async def decide_order(b, bot, oid, action):
     return f"Order #{oid} {new}."
 
 
+MENU = [("📊 Stats", "stats"), ("⏳ Pending UPI", "deps"), ("📦 Orders", "orders"), ("👤 User", "user"),
+        ("💰 Balance", "balance"), ("✉️ Message", "message"), ("🚫 Ban", "ban"), ("✅ Unban", "unban"),
+        ("🎟 Coupon", "coupon"), ("📢 Broadcast", "broadcast"), ("💾 Backup", "backup"), ("⚙️ Settings", "settings")]
+ASK = {"user": "Send the user ID", "ban": "Send the user ID to ban", "unban": "Send the user ID to unban",
+       "balance": "Send: USER_ID AMOUNT (use -2 to deduct)", "message": "Send: USER_ID your message",
+       "coupon": "Send: CODE PERCENT MAXUSES (CODE alone removes it)", "broadcast": "Send the message for all users"}
+
+
+def grid(items):
+    buttons = [Btn(label, callback_data=f"p:{key}") for label, key in items]
+    return KB([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
+
+
+def parse(key, raw):
+    """Turn a chat reply into the same input the web panel sends."""
+    parts = raw.split(maxsplit=1)
+    if key in ("user", "ban", "unban"):
+        return key, {"uid": raw}
+    if key == "balance":
+        return key, {"uid": parts[0], "amount": parts[1]}
+    if key == "message":
+        return key, {"uid": parts[0], "text": parts[1]}
+    if key == "coupon":
+        a = raw.split()
+        return key, {"code": a[0], "percent": a[1] if len(a) == 3 else 0, "uses": a[2] if len(a) == 3 else 0}
+    if key == "broadcast":
+        return key, {"text": raw}
+    return "setting", {"key": key.removeprefix("set_"), "value": "" if raw == "-" else raw}
+
+
 def build(b, main):
     url = b.WEBAPP_URL.rstrip("/") + "/admin"
     owner = filters.User(b.OWNER) & filters.ChatType.PRIVATE
 
     async def start(u, c):
         markup = KB([[Btn("Open Panel", web_app=WebAppInfo(url))]]) if b.WEBAPP_URL else None
-        await u.message.reply_text("Admin bot. Alerts will arrive here.", reply_markup=markup)
+        await u.message.reply_text("Admin bot. Alerts will arrive here. Use /admin for the chat panel.", reply_markup=markup)
+
+    async def panel_menu(u, c):
+        c.user_data.clear()
+        await u.message.reply_text("Admin panel", reply_markup=grid(MENU))
+
+    async def run(c, message, name, data):
+        try:
+            out = await c.bot_data["handle"](name, data)
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError, IndexError):
+            out = {"error": "Invalid input."}
+        await message.reply_text(f"✅ {out['ok']}" if out.get("ok") else f"❌ {out.get('error')}")
+
+    async def reply(u, c):
+        key = c.user_data.pop("wait", None)
+        if not key:
+            return
+        try:
+            name, data = parse(key, u.message.text.strip())
+        except IndexError:
+            return await u.message.reply_text("❌ Wrong format. Open /admin and try again.")
+        if name in ("balance", "broadcast"):
+            c.user_data["confirm"] = (name, data)
+            return await u.message.reply_text(
+                f"Confirm {name}?\n{u.message.text[:3000]}",
+                reply_markup=grid([("Confirm", "yes"), ("Cancel", "no")]))
+        await run(c, u.message, name, data)
+
+    async def show(c, q, key):
+        send = q.message.reply_text
+        if key in ASK:
+            c.user_data["wait"] = key
+            return await send(ASK[key])
+        if key in ("yes", "no"):
+            pending = c.user_data.pop("confirm", None)
+            await q.edit_message_text("Working..." if pending and key == "yes" else "Cancelled.")
+            if pending and key == "yes":
+                await run(c, q.message, *pending)
+            return
+        if key == "settings":
+            return await send("Settings", reply_markup=grid([(k, f"set_{k}") for k in b.DEFAULTS]))
+        if key.startswith("set_"):
+            c.user_data["wait"] = key
+            return await send(f"{key[4:]} is now: {b.get(key[4:]) or '(empty)'}\n\n"
+                              "Send the new value (- to clear). Prices are in cents, switches are 1 or 0.")
+        if key == "backup":
+            return await run(c, q.message, "backup", {})
+        data = await c.bot_data["handle"]("data", {})
+        if key == "stats":
+            return await send(data["stats"])
+        if key == "deps":
+            for dep, uid, inr, upi, utr in data["deposits"]:
+                await send(f"UPI deposit #{dep}\nUser: {uid}\nAmount: ₹{inr}\nUPI: {upi}\nUTR: {utr}",
+                           reply_markup=KB([[Btn("Approve", callback_data=f"dok:{dep}"),
+                                             Btn("Decline", callback_data=f"dno:{dep}")]]))
+            return None if data["deposits"] else await send("No pending UPI deposits.")
+        for oid, uid, d, e, status in data["orders"]:
+            row = ([Btn("Success", callback_data=f"ook:{oid}"), Btn("Reject + Refund", callback_data=f"ono:{oid}")]
+                   if status == "pending" else [Btn("Mark completed", callback_data=f"odone:{oid}")])
+            await send(f"Order #{oid} ({status})\nUser: {uid}\nDomain: {d}\nEmail: {e}",
+                       reply_markup=KB([row]))
+        if not data["orders"]:
+            await send("No open orders.")
 
     async def button(u, c):
         q = u.callback_query
@@ -62,6 +154,8 @@ def build(b, main):
             return
         await q.answer()
         action, _, num = q.data.partition(":")
+        if action == "p":
+            return await show(c, q, num)
         if action in ("dok", "dno"):
             result = await decide_deposit(b, main.bot, int(num), action == "dok")
         else:
@@ -70,6 +164,8 @@ def build(b, main):
 
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start, filters=owner))
+    app.add_handler(CommandHandler("admin", panel_menu, filters=owner))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & owner, reply))
     app.add_handler(CallbackQueryHandler(button))
     return app
 
@@ -174,6 +270,8 @@ def routes(server, b, main, panel):
         return {"ok": f"User {uid} | Wallet {b.usd(b.balance(uid))} | Banned: {banned}\n"
                       + "\n".join(f"#{i} {d} - {s}" for i, d, s in history)}
 
+    panel.bot_data["handle"] = handle
+
     async def api(req):
         if site.user_id(req.headers.get("X-Init-Data", ""), TOKEN) != b.OWNER:
             return web.json_response({"error": "Not allowed."}, status=403)
@@ -181,6 +279,8 @@ def routes(server, b, main, panel):
             out = await handle(req.match_info["name"], await req.json())
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             out = {"error": "Invalid input."}
+        if out.get("ok"):
+            await b.notify(panel.bot, b.OWNER, "✅ " + out["ok"])
         return web.json_response(out)
 
     async def page(_):

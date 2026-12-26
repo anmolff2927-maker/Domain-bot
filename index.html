@@ -7,7 +7,7 @@ input,textarea,button{font:inherit;box-sizing:border-box;width:100%;padding:10px
 button{border:0;background:var(--tg-theme-button-color,#2481cc);color:var(--tg-theme-button-text-color,#fff)}
 [hidden]{display:none}
 </style>
-<h3>.cv Domains</h3><div>Wallet: <b id="wallet"></b> · Price: <b id="price"></b></div>
+<h3>.cv Domains</h3><div>Wallet: <b id="wallet"></b></div>
 <section><b>Buy domain</b><input id="domain" placeholder="johnsmith.cv"><button onclick="search()">Search</button>
 <div id="order" hidden><input id="email" type="email" placeholder="Your email"><input id="coupon" placeholder="Coupon (optional)">
 <button onclick="quote()">Apply coupon</button><button onclick="buy()">Place order</button></div></section>
@@ -24,7 +24,9 @@ button{border:0;background:var(--tg-theme-button-color,#2481cc);color:var(--tg-t
 const tg=window.Telegram.WebApp,$=id=>document.getElementById(id);tg.ready();tg.expand();
 if(!tg.initData)document.body.textContent='Please open this from Telegram.';
 let domain,dep,pid,supportUrl,busy=false;
-const say=m=>tg.showAlert?tg.showAlert(m):alert(m);
+const say=m=>{const d=document.createElement('div');d.textContent=m;
+  d.style.cssText='position:fixed;left:12px;right:12px;bottom:12px;padding:14px;border-radius:10px;background:#222;color:#fff;z-index:9;white-space:pre-wrap';
+  document.body.append(d);setTimeout(()=>d.remove(),4000);tg.HapticFeedback?.impactOccurred('medium')};
 async function call(name,body={}){
   if(busy)return;busy=true;
   try{const r=await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json','X-Init-Data':tg.initData},body:JSON.stringify(body)});
@@ -34,7 +36,7 @@ async function call(name,body={}){
 function row(box,text){const p=document.createElement('p');p.textContent=text;$(box).append(p);return p}
 async function load(){
   const j=await call('me');if(!j)return;
-  $('wallet').textContent=j.wallet;$('price').textContent=j.price;$('terms').textContent=j.terms;$('cbtn').hidden=!j.crypto;
+  $('wallet').textContent=j.wallet;$('terms').textContent=j.terms;$('cbtn').hidden=!j.crypto;
   supportUrl=j.support;$('slink').hidden=!supportUrl;$('sform').hidden=!!supportUrl;
   $('orders').textContent='';$('deposits').textContent='';
   for(const[id,d,s]of j.orders){const p=row('orders',`#${id} ${d} - ${s}`);
