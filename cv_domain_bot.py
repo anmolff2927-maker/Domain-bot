@@ -2,7 +2,7 @@
 # Variables: BOT_TOKEN, OWNER_ID, NAMESILO_KEY, OXAPAY_KEY
 # Volume mount /data, start command: python cv_domain_bot.py
 # Owner panel: separate bot (ADMIN_BOT_TOKEN), see admin.py
-import os, re, sqlite3, secrets, asyncio, sys
+import os, re, sqlite3, secrets, asyncio, sys, hashlib, hmac
 import httpx
 import web
 import admin
@@ -18,7 +18,8 @@ NAMESILO = os.environ["NAMESILO_KEY"]
 OXAPAY = os.environ["OXAPAY_KEY"]
 
 DEFAULTS = {
-    "price": "350",        # selling price in cents
+    "price_min": "300", "price_max": "400",  # selling price range in cents
+    "list_price": "1000",  # regular price the discount is shown against
     "rate": "101",         # INR per 1 USD for UPI
     "max_cost": "1000",    # max NameSilo cost in cents
     "upi_ids": "", "channel": "", "support": "", "upi": "1", "crypto": "1", "maintenance": "0",
@@ -184,9 +185,25 @@ async def late_notice(bot, dep, delay=300):
 
 
 # ---------- shared by bot and Mini App ----------
-def price_for(uid, code):
+def domain_price(domain):
+    """Random looking price in the range, but always the same for one domain."""
+    low, high = sorted((int(get("price_min")), int(get("price_max"))))
+    n = int.from_bytes(hmac.new(TOKEN.encode(), domain.encode(), hashlib.sha256).digest()[:8], "big")
+    cut = low + (high - low) * 6 // 10  # 3.60 for a 3.00-4.00 range
+    a, z = (cut, high) if n % 100 < 80 else (low, max(cut - 1, low))  # 80% in the upper band
+    return a + (n // 100) % (z - a + 1)
+
+
+def offer(cents):
+    regular = int(get("list_price"))
+    if cents >= regular:
+        return usd(cents)
+    return f"{usd(cents)} ({(regular - cents) * 100 / regular:.1f}% OFF, regular {usd(regular)})"
+
+
+def price_for(uid, code, domain):
     """Price in cents, or None if the coupon cannot be used."""
-    price = int(get("price"))
+    price = domain_price(domain)
     if not code:
         return price
     row = one("SELECT percent,max_uses FROM coupons WHERE code=?", code)
@@ -205,7 +222,7 @@ async def place_order(bot, uid, d, e, code=""):
         return None, f"{d} is no longer available. You have not been charged."
     if one("SELECT 1 FROM orders WHERE domain=? AND status!='rejected'", d):
         return None, "An order for this domain already exists."
-    price = price_for(uid, code)
+    price = price_for(uid, code, d)
     if price is None:
         return None, "Invalid or used coupon."
     balance(uid)
@@ -352,7 +369,7 @@ async def start(u: Update, c):
         reply_markup=ReplyKeyboardRemove())
     await u.message.reply_text(
         "🌐 Own your name online with a domain like yourname.cv\n\n"
-        f"💲 Price: {usd(int(get('price')))} for 1 year\n"
+        f"💲 Price: {usd(int(get('price_min')))} to {usd(int(get('price_max')))} for 1 year\n"
         f"💰 Your wallet: {usd(bal)}\n\n"
         "How it works:\n"
         "1️⃣ Add funds\n"
@@ -405,7 +422,7 @@ async def text(u: Update, c):
         c.user_data["email"] = msg
         c.user_data.pop("step")
         return await u.message.reply_text(
-            f"Domain: {c.user_data['domain']}\nEmail: {msg}\nPrice: {usd(int(get('price')))}",
+            f"Domain: {c.user_data['domain']}\nEmail: {msg}\nPrice: {offer(domain_price(c.user_data['domain']))}",
             reply_markup=KB([[Btn("Place order", callback_data="buy")]]))
 
     name = msg.removesuffix(".cv")
@@ -421,7 +438,7 @@ async def text(u: Update, c):
     c.user_data["domain"] = domain
     c.user_data["step"] = "email"
     await u.message.reply_text(
-        f"{domain} is available!\nPrice: {usd(int(get('price')))} (1 year)\n\n"
+        f"{domain} is available!\nPrice: {offer(domain_price(domain))} for 1 year\n\n"
         "Send your email address to order.")
 
 

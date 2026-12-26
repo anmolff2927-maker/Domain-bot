@@ -14,7 +14,7 @@ button{border:0;background:var(--tg-theme-button-color,#2481cc);color:var(--tg-t
 <input id="amount" placeholder="Amount USD (-2 to deduct)"><button onclick="user('balance')">Change balance</button>
 <textarea id="text" placeholder="Message"></textarea><button onclick="user('message')">Send message</button>
 <button onclick="user('ban')">Ban</button><button onclick="user('unban')">Unban</button><pre id="info"></pre></section>
-<section><b>Settings</b> (price and max cost in cents, switches 1 or 0)<div id="settings"></div></section>
+<section><b>Settings</b> (prices and max cost in cents, switches 1 or 0)<div id="settings"></div></section>
 <section><b>Coupons</b> (0 uses removes)<div id="coupons"></div><input id="code" placeholder="Code">
 <input id="percent" type="number" placeholder="Discount %"><input id="uses" type="number" placeholder="Max uses">
 <button onclick="act('coupon',{code:val('code'),percent:val('percent'),uses:val('uses')})">Save coupon</button></section>

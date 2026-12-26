@@ -101,7 +101,7 @@ def routes(server, b, main, panel):
             return {"ok": await decide_order(b, main.bot, int(j["id"]), str(j["action"]))}
         if name == "setting":
             k, v = str(j["key"]), str(j["value"]).strip()
-            if k in ("price", "max_cost", "rate"):
+            if k in ("price_min", "price_max", "list_price", "max_cost", "rate"):
                 valid = v.isdigit() and 0 < int(v) < 1000000
             elif k in ("upi", "crypto", "maintenance"):
                 valid = v in ("0", "1")

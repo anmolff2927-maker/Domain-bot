@@ -47,7 +47,7 @@ async def start(app, b, extra):
     async def handle(name, uid, j):
         if name == "me":
             return {
-                "wallet": b.usd(b.balance(uid)), "price": b.usd(int(b.get("price"))),
+                "wallet": b.usd(b.balance(uid)), "price": f"{b.usd(int(b.get('price_min')))} - {b.usd(int(b.get('price_max')))}",
                 "terms": b.get("terms"), "support": b.get("support"), "crypto": b.get("crypto") == "1",
                 "orders": rows("SELECT id,domain,status FROM orders WHERE uid=? ORDER BY id DESC LIMIT 20", uid),
                 "deposits": rows("SELECT id,inr,status,upi FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 10", uid)}
@@ -60,10 +60,10 @@ async def start(app, b, extra):
                 free = await b.is_available(d)
                 if free is None:
                     return {"error": "Could not check, try again."}
-                return {"domain": d, "free": free}
+                return {"domain": d, "free": free, "offer": b.offer(b.domain_price(d))}
             code = str(j.get("coupon", "")).strip().upper()
             if name == "quote":
-                price = b.price_for(uid, code)
+                price = b.price_for(uid, code, d)
                 return {"error": "Invalid or used coupon."} if price is None else {"price": b.usd(price)}
             email = str(j["email"]).strip().lower()
             if not b.re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", email):

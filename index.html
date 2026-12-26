@@ -45,7 +45,7 @@ async function load(){
 async function done(n,b){const j=await call(n,b);if(j){say(j.ok);await load()}return j}
 function showPay(id,u,inr){dep=id;$('pay').hidden=false;$('payinfo').textContent=`Pay ₹${inr} to ${u}, then enter the UTR.`}
 async function search(){$('order').hidden=true;const j=await call('search',{domain:$('domain').value});if(!j)return;
-  if(!j.free)return say(j.domain+' is not available.');domain=j.domain;$('order').hidden=false;say(j.domain+' is available!')}
+  if(!j.free)return say(j.domain+' is not available.');domain=j.domain;$('order').hidden=false;say(j.domain+' is available for '+j.offer)}
 async function quote(){const j=await call('quote',{domain,coupon:$('coupon').value});if(j)say('Price after coupon: '+j.price)}
 async function buy(){if(await done('buy',{domain,email:$('email').value,coupon:$('coupon').value}))$('order').hidden=true}
 async function upi(){const j=await call('upi',{amount:$('amount').value});if(j){showPay(j.dep,j.upi,j.inr);await load()}}
