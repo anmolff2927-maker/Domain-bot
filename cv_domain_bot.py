@@ -4,7 +4,7 @@
 # Owner panel: /admin
 import os, re, sqlite3, secrets, asyncio
 import httpx
-from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup as KB, ReplyKeyboardMarkup
+from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup as KB, ReplyKeyboardRemove
 from telegram.error import TelegramError
 from telegram.ext import (Application, CommandHandler, MessageHandler,
                           CallbackQueryHandler, ContextTypes, filters)
@@ -136,10 +136,13 @@ async def is_paid(gateway, track, cents, inr):
 
 
 # ---------- user commands ----------
-SEARCH, ADD, WALLET, ORDERS, SUPPORT, TERMS = (
-    "🔍 Search", "➕ Add Funds", "💰 Wallet", "📦 My Orders", "💬 Support", "📝 Terms")
-MENU = ReplyKeyboardMarkup([[SEARCH, ADD], [WALLET, ORDERS], [SUPPORT, TERMS]],
-                           resize_keyboard=True)
+def button_of(label, key):
+    return Btn(label, callback_data=f"m:{key}")
+
+
+MENU = KB([[button_of("🔍 Search", "search"), button_of("➕ Add Funds", "add")],
+           [button_of("💰 Wallet", "wallet"), button_of("📦 My Orders", "orders")],
+           [button_of("💬 Support", "support"), button_of("📝 Terms", "terms")]])
 
 
 async def ask_method(message, amt):
@@ -153,36 +156,41 @@ async def ask_method(message, amt):
     await message.reply_text(f"How would you like to add ${amt}?", reply_markup=KB([row]))
 
 
-async def menu_tap(u, c, choice):
-    uid, reply = u.effective_user.id, u.message.reply_text
+async def menu_tap(message, uid, c, choice):
+    reply = message.reply_text
     c.user_data.clear()
-    if choice == TERMS:
-        return await reply(get("terms"))
+    if choice == "terms":
+        return await reply(get("terms"), reply_markup=MENU)
     if msg := blocked(uid):
         return await reply(msg)
-    if choice == SEARCH:
+    if choice == "search":
+        c.user_data["step"] = "search"
         return await reply("Send the name you want, e.g. johnsmith.cv")
-    if choice == ADD:
+    if choice == "add":
         return await reply("Choose an amount, or type /add AMOUNT", reply_markup=KB([[
             Btn(f"${n}", callback_data=f"amt:{n}") for n in (4, 5, 10, 20)]]))
-    if choice == WALLET:
-        return await reply(f"Wallet: {usd(balance(uid))}")
-    if choice == ORDERS:
+    if choice == "wallet":
+        return await reply(f"Wallet: {usd(balance(uid))}", reply_markup=MENU)
+    if choice == "orders":
         rows = db.execute("SELECT id,domain,status FROM orders WHERE uid=? "
                           "ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
-        return await reply("\n".join(f"#{i} {d} - {st}" for i, d, st in rows) or "No orders yet.")
-    c.user_data["support"] = True
-    await reply("Type your message for support.")
+        return await reply("\n".join(f"#{i} {d} - {st}" for i, d, st in rows) or "No orders yet.",
+                           reply_markup=MENU)
+    if choice == "support":
+        c.user_data["step"] = "support"
+        await reply("Type your message for support.")
 
 
 async def start(u: Update, c):
     uid = u.effective_user.id
     bal = balance(uid)
+    c.user_data.clear()
     if msg := blocked(uid):
         return await u.message.reply_text(msg)
+    # removes the old bottom keyboard for existing users
+    await u.message.reply_text("Welcome!", reply_markup=ReplyKeyboardRemove())
     await u.message.reply_text(
-        f".cv domains for {usd(int(get('price')))} (1 year)\nWallet: {usd(bal)}\n\n"
-        "Use the menu below, or just send a name like johnsmith.cv",
+        f".cv domains for {usd(int(get('price')))} (1 year)\nWallet: {usd(bal)}",
         reply_markup=MENU)
 
 
@@ -201,23 +209,28 @@ async def add(u: Update, c):
 
 async def text(u: Update, c):
     uid, raw = u.effective_user.id, u.message.text.strip()
-    if raw in (SEARCH, ADD, WALLET, ORDERS, SUPPORT, TERMS):
-        return await menu_tap(u, c, raw)
     if uid == OWNER and c.user_data.get("wait"):
         return await admin_input(u, c, raw)
+    step = c.user_data.get("step")
+    if not step:
+        return  # ignore any text unless a button asked for it
     if msg := blocked(uid):
         return await u.message.reply_text(msg)
     balance(uid)
-    if c.user_data.pop("support", None):
+
+    if step == "support":
+        c.user_data.pop("step")
         sent = await notify(c.bot, OWNER, f"Support message from {uid}:\n\n{raw[:3500]}\n\n"
                                           f"Reply with: /reply {uid} your message")
-        return await u.message.reply_text("Sent to support." if sent else "Could not send, try again.")
+        return await u.message.reply_text("Sent to support." if sent else "Could not send, try again.",
+                                          reply_markup=MENU)
     msg = raw.lower()
 
-    if "@" in msg and c.user_data.get("domain"):
+    if step == "email":
         if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", msg):
             return await u.message.reply_text("Invalid email, please send it again.")
         c.user_data["email"] = msg
+        c.user_data.pop("step")
         return await u.message.reply_text(
             f"Domain: {c.user_data['domain']}\nEmail: {msg}\nPrice: {usd(int(get('price')))}",
             reply_markup=KB([[Btn("Place order", callback_data="buy")]]))
@@ -233,6 +246,7 @@ async def text(u: Update, c):
         return await u.message.reply_text(f"{domain} is not available (taken or premium).")
     c.user_data.clear()
     c.user_data["domain"] = domain
+    c.user_data["step"] = "email"
     await u.message.reply_text(
         f"{domain} is available!\nPrice: {usd(int(get('price')))} (1 year)\n\n"
         "Send your email address to order.")
@@ -444,6 +458,12 @@ async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     action, _, num = q.data.partition(":")
 
+    if q.message.chat.type != "private":
+        return
+    if action == "m":
+        c.user_data.pop("wait", None)
+        return await menu_tap(q.message, uid, c, num)
+
     if action == "a":
         if uid == OWNER:
             await admin_button(q, c, num)
@@ -453,6 +473,7 @@ async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return await c.bot.send_message(uid, msg)
 
     if action == "amt":
+        c.user_data.pop("step", None)
         return await ask_method(q.message, int(num))
 
     if action in ("zap", "oxa"):
