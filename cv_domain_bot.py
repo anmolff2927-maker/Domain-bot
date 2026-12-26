@@ -4,7 +4,7 @@
 # Owner panel: /admin
 import os, re, sqlite3, secrets, asyncio
 import httpx
-from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup as KB
+from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup as KB, ReplyKeyboardMarkup
 from telegram.error import TelegramError
 from telegram.ext import (Application, CommandHandler, MessageHandler,
                           CallbackQueryHandler, ContextTypes, filters)
@@ -136,6 +136,45 @@ async def is_paid(gateway, track, cents, inr):
 
 
 # ---------- user commands ----------
+SEARCH, ADD, WALLET, ORDERS, SUPPORT, TERMS = (
+    "🔍 Search", "➕ Add Funds", "💰 Wallet", "📦 My Orders", "💬 Support", "📝 Terms")
+MENU = ReplyKeyboardMarkup([[SEARCH, ADD], [WALLET, ORDERS], [SUPPORT, TERMS]],
+                           resize_keyboard=True)
+
+
+async def ask_method(message, amt):
+    row = []
+    if get("upi") == "1":
+        row.append(Btn(f"UPI (₹{amt * int(get('rate'))})", callback_data=f"zap:{amt}"))
+    if get("crypto") == "1":
+        row.append(Btn("Crypto", callback_data=f"oxa:{amt}"))
+    if not row:
+        return await message.reply_text("Payments are currently disabled.")
+    await message.reply_text(f"How would you like to add ${amt}?", reply_markup=KB([row]))
+
+
+async def menu_tap(u, c, choice):
+    uid, reply = u.effective_user.id, u.message.reply_text
+    c.user_data.clear()
+    if choice == TERMS:
+        return await reply(get("terms"))
+    if msg := blocked(uid):
+        return await reply(msg)
+    if choice == SEARCH:
+        return await reply("Send the name you want, e.g. johnsmith.cv")
+    if choice == ADD:
+        return await reply("Choose an amount, or type /add AMOUNT", reply_markup=KB([[
+            Btn(f"${n}", callback_data=f"amt:{n}") for n in (4, 5, 10, 20)]]))
+    if choice == WALLET:
+        return await reply(f"Wallet: {usd(balance(uid))}")
+    if choice == ORDERS:
+        rows = db.execute("SELECT id,domain,status FROM orders WHERE uid=? "
+                          "ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
+        return await reply("\n".join(f"#{i} {d} - {st}" for i, d, st in rows) or "No orders yet.")
+    c.user_data["support"] = True
+    await reply("Type your message for support.")
+
+
 async def start(u: Update, c):
     uid = u.effective_user.id
     bal = balance(uid)
@@ -143,8 +182,8 @@ async def start(u: Update, c):
         return await u.message.reply_text(msg)
     await u.message.reply_text(
         f".cv domains for {usd(int(get('price')))} (1 year)\nWallet: {usd(bal)}\n\n"
-        "Search: send a name, e.g. johnsmith.cv\n"
-        "Add funds: /add 5 (amount in USD)\nTerms: /terms")
+        "Use the menu below, or just send a name like johnsmith.cv",
+        reply_markup=MENU)
 
 
 async def terms(u: Update, c):
@@ -157,24 +196,22 @@ async def add(u: Update, c):
     a = c.args
     if len(a) != 1 or not re.fullmatch(r"[1-9]\d{0,2}", a[0]):
         return await u.message.reply_text("Usage: /add 5 (1 to 999 USD)")
-    amt, rate = int(a[0]), int(get("rate"))
-    row = []
-    if get("upi") == "1":
-        row.append(Btn(f"UPI (₹{amt * rate})", callback_data=f"zap:{amt}"))
-    if get("crypto") == "1":
-        row.append(Btn("Crypto", callback_data=f"oxa:{amt}"))
-    if not row:
-        return await u.message.reply_text("Payments are currently disabled.")
-    await u.message.reply_text(f"How would you like to add ${amt}?", reply_markup=KB([row]))
+    await ask_method(u.message, int(a[0]))
 
 
 async def text(u: Update, c):
     uid, raw = u.effective_user.id, u.message.text.strip()
+    if raw in (SEARCH, ADD, WALLET, ORDERS, SUPPORT, TERMS):
+        return await menu_tap(u, c, raw)
     if uid == OWNER and c.user_data.get("wait"):
         return await admin_input(u, c, raw)
     if msg := blocked(uid):
         return await u.message.reply_text(msg)
     balance(uid)
+    if c.user_data.pop("support", None):
+        sent = await notify(c.bot, OWNER, f"Support message from {uid}:\n\n{raw[:3500]}\n\n"
+                                          f"Reply with: /reply {uid} your message")
+        return await u.message.reply_text("Sent to support." if sent else "Could not send, try again.")
     msg = raw.lower()
 
     if "@" in msg and c.user_data.get("domain"):
@@ -254,6 +291,16 @@ async def cancel(u: Update, c):
     c.user_data.pop("wait", None)
     c.user_data.pop("confirm", None)
     await u.message.reply_text("Cancelled.")
+
+
+async def reply_user(u: Update, c):
+    if u.effective_user.id != OWNER:
+        return
+    a = u.message.text.split(maxsplit=2)
+    if len(a) != 3 or not a[1].isdigit():
+        return await u.message.reply_text("Usage: /reply USER_ID message")
+    sent = await notify(c.bot, int(a[1]), f"Support: {a[2]}")
+    await u.message.reply_text("Sent." if sent else "Could not send.")
 
 
 async def ask_confirm(u, c, data, question):
@@ -402,8 +449,11 @@ async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
             await admin_button(q, c, num)
         return
 
-    if action in ("zap", "oxa", "buy") and (msg := blocked(uid)):
+    if action in ("zap", "oxa", "buy", "amt") and (msg := blocked(uid)):
         return await c.bot.send_message(uid, msg)
+
+    if action == "amt":
+        return await ask_method(q.message, int(num))
 
     if action in ("zap", "oxa"):
         if get("upi" if action == "zap" else "crypto") != "1":
@@ -447,6 +497,12 @@ async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
             return await q.edit_message_text("Please search again.")
         if one("SELECT 1 FROM orders WHERE domain=? AND status!='rejected'", d):
             return await q.edit_message_text("An order for this domain already exists.")
+        free = await is_available(d)  # second check, right before charging
+        if free is None:
+            return await c.bot.send_message(uid, "Could not verify the domain. Tap the button again shortly.")
+        if not free:
+            c.user_data.clear()
+            return await q.edit_message_text(f"{d} is no longer available. You have not been charged.")
         price = int(get("price"))
         balance(uid)
         with db:
@@ -503,7 +559,7 @@ async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 app = Application.builder().token(TOKEN).build()
 for cmd, fn in (("start", start), ("add", add), ("terms", terms),
-                ("admin", admin), ("cancel", cancel)):
+                ("admin", admin), ("cancel", cancel), ("reply", reply_user)):
     app.add_handler(CommandHandler(cmd, fn, filters=filters.ChatType.PRIVATE))
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, text))
 app.add_handler(CallbackQueryHandler(button))
