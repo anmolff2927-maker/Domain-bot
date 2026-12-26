@@ -111,6 +111,10 @@ def routes(server, b, main, panel):
                 v = "\n".join(ids)
             elif k == "channel":
                 valid = v == "" or bool(re.fullmatch(r"@[A-Za-z]\w{3,31}", v))
+            elif k == "support":
+                if re.fullmatch(r"@[A-Za-z]\w{3,31}", v):
+                    v = "https://t.me/" + v[1:]
+                valid = v == "" or bool(re.fullmatch(r"https://t\.me/[\w+/-]{4,64}", v))
             else:
                 valid = k == "terms" and 0 < len(v) <= 3500
             if not valid:

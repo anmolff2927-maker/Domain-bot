@@ -21,7 +21,7 @@ DEFAULTS = {
     "price": "350",        # selling price in cents
     "rate": "101",         # INR per 1 USD for UPI
     "max_cost": "1000",    # max NameSilo cost in cents
-    "upi_ids": "", "channel": "", "upi": "1", "crypto": "1", "maintenance": "0",
+    "upi_ids": "", "channel": "", "support": "", "upi": "1", "crypto": "1", "maintenance": "0",
     "terms": "Domains are registered for 1 year. Renewal is not included. "
              "Rejected orders are refunded to your wallet.",
 }
@@ -332,6 +332,9 @@ async def menu_tap(message, uid, c, choice):
                           "ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
         return await reply("\n".join(f"#{i} {d} - {st}" for i, d, st in rows) or "No orders yet.",
                            reply_markup=MENU)
+    if choice == "support" and get("support"):
+        return await reply("Contact support 👇", reply_markup=KB([[
+            Btn("💬 Contact Support", url=get("support"))]]))
     if choice == "support":
         c.user_data["step"] = "support"
         await reply("Type your message for support.")

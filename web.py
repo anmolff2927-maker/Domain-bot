@@ -48,7 +48,7 @@ async def start(app, b, extra):
         if name == "me":
             return {
                 "wallet": b.usd(b.balance(uid)), "price": b.usd(int(b.get("price"))),
-                "terms": b.get("terms"), "crypto": b.get("crypto") == "1",
+                "terms": b.get("terms"), "support": b.get("support"), "crypto": b.get("crypto") == "1",
                 "orders": rows("SELECT id,domain,status FROM orders WHERE uid=? ORDER BY id DESC LIMIT 20", uid),
                 "deposits": rows("SELECT id,inr,status,upi FROM deposits WHERE uid=? ORDER BY id DESC LIMIT 10", uid)}
         if name in ("search", "quote", "buy"):

@@ -17,12 +17,13 @@ button{border:0;background:var(--tg-theme-button-color,#2481cc);color:var(--tg-t
 <button id="check" hidden onclick="check()">Check crypto payment</button></section>
 <section><b>My orders</b><div id="orders"></div></section>
 <section><b>My UPI payments</b><div id="deposits"></div></section>
-<section><b>Support</b><textarea id="text"></textarea><button onclick="support()">Send</button></section>
+<section><b>Support</b><div id="sform"><textarea id="text"></textarea><button onclick="support()">Send</button></div>
+<button id="slink" hidden onclick="tg.openTelegramLink(supportUrl)">💬 Contact Support</button></section>
 <section><b>Terms</b><p id="terms"></p></section>
 <script>
 const tg=window.Telegram.WebApp,$=id=>document.getElementById(id);tg.ready();tg.expand();
 if(!tg.initData)document.body.textContent='Please open this from Telegram.';
-let domain,dep,pid,busy=false;
+let domain,dep,pid,supportUrl,busy=false;
 const say=m=>tg.showAlert?tg.showAlert(m):alert(m);
 async function call(name,body={}){
   if(busy)return;busy=true;
@@ -34,6 +35,7 @@ function row(box,text){const p=document.createElement('p');p.textContent=text;$(
 async function load(){
   const j=await call('me');if(!j)return;
   $('wallet').textContent=j.wallet;$('price').textContent=j.price;$('terms').textContent=j.terms;$('cbtn').hidden=!j.crypto;
+  supportUrl=j.support;$('slink').hidden=!supportUrl;$('sform').hidden=!!supportUrl;
   $('orders').textContent='';$('deposits').textContent='';
   for(const[id,d,s]of j.orders){const p=row('orders',`#${id} ${d} - ${s}`);
     if(s==='delivered'){const b=document.createElement('button');b.textContent='Received, Accept';b.onclick=()=>done('accept',{id});p.append(b)}}
