@@ -1,9 +1,11 @@
 # .cv domain selling bot (Railway)
 # Variables: BOT_TOKEN, OWNER_ID, NAMESILO_KEY, OXAPAY_KEY, ZAPUPI_KEY
 # Volume mount /data, start command: python cv_domain_bot.py
-import os, re, sqlite3, secrets
+# Owner panel: /admin
+import os, re, sqlite3, secrets, asyncio
 import httpx
 from telegram import Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup as KB
+from telegram.error import TelegramError
 from telegram.ext import (Application, CommandHandler, MessageHandler,
                           CallbackQueryHandler, ContextTypes, filters)
 
@@ -12,9 +14,15 @@ OWNER = int(os.environ["OWNER_ID"])
 NAMESILO = os.environ["NAMESILO_KEY"]
 OXAPAY = os.environ["OXAPAY_KEY"]
 ZAPUPI = os.environ["ZAPUPI_KEY"]
-UPI_RATE = 101          # UPI: 1 USDT = 101 INR
-MAX_USD = 10.0          # only non-premium names up to $10
-PRICE = 350             # cents: $10 with 65% off
+
+DEFAULTS = {
+    "price": "350",        # selling price in cents
+    "rate": "101",         # INR per 1 USD for UPI
+    "max_cost": "1000",    # max NameSilo cost in cents
+    "upi": "1", "crypto": "1", "maintenance": "0",
+    "terms": "Domains are registered for 1 year. Renewal is not included. "
+             "Rejected orders are refunded to your wallet.",
+}
 
 
 def usd(cents):
@@ -28,17 +36,55 @@ CREATE TABLE IF NOT EXISTS payments(id TEXT PRIMARY KEY, uid INTEGER, gateway TE
   cents INTEGER, inr INTEGER, track TEXT, status TEXT DEFAULT 'pending');
 CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, uid INTEGER, domain TEXT,
   email TEXT, price INTEGER, status TEXT DEFAULT 'pending');
+CREATE TABLE IF NOT EXISTS banned(id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, uid INTEGER, cents INTEGER,
+  at TEXT DEFAULT CURRENT_TIMESTAMP);
 """)
+
+
+def one(sql, *args):
+    return db.execute(sql, args).fetchone()
+
+
+def get(key):
+    row = one("SELECT v FROM settings WHERE k=?", key)
+    return row[0] if row else DEFAULTS[key]
+
+
+def put(key, value):
+    with db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, str(value)))
 
 
 def balance(uid):
     with db:
         db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
-    return db.execute("SELECT bal FROM users WHERE id=?", (uid,)).fetchone()[0]
+    return one("SELECT bal FROM users WHERE id=?", uid)[0]
 
 
+def blocked(uid):
+    """Returns a message if this user may not use the bot right now."""
+    if uid == OWNER:
+        return None
+    if one("SELECT 1 FROM banned WHERE id=?", uid):
+        return "You are banned from using this bot."
+    if get("maintenance") == "1":
+        return "The bot is under maintenance. Please try again later."
+    return None
+
+
+async def notify(bot, chat_id, text, markup=None):
+    try:
+        await bot.send_message(chat_id, text, reply_markup=markup)
+        return True
+    except TelegramError:
+        return False
+
+
+# ---------- external APIs ----------
 async def is_available(domain):
-    """True = free and <= $10, False = taken/premium, None = could not check."""
+    """True = free and within max cost, False = taken/premium, None = could not check."""
     try:
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.get("https://www.namesilo.com/api/checkRegisterAvailability",
@@ -53,7 +99,8 @@ async def is_available(domain):
             found = [found]
         for d in found:
             if d.get("domain") == domain:
-                return int(d.get("premium", 1)) == 0 and float(d["price"]) <= MAX_USD
+                return (int(d.get("premium", 1)) == 0
+                        and float(d["price"]) * 100 <= int(get("max_cost")))
         return False if reply.get("unavailable") else None
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
         return None
@@ -88,76 +135,297 @@ async def is_paid(gateway, track, cents, inr):
         return str(d["status"]).lower() == "success" and float(d["amount"]) >= inr
 
 
+# ---------- user commands ----------
 async def start(u: Update, c):
-    bal = balance(u.effective_user.id)
+    uid = u.effective_user.id
+    bal = balance(uid)
+    if msg := blocked(uid):
+        return await u.message.reply_text(msg)
     await u.message.reply_text(
-        f".cv domain sirf {usd(PRICE)} mein (65% OFF, 1 saal)\nWallet: {usd(bal)}\n\n"
-        "Search: naam bhejo, jaise rahulkumar.cv\nPaise add: /add 5  (amount USD mein)")
+        f".cv domains for {usd(int(get('price')))} (1 year)\nWallet: {usd(bal)}\n\n"
+        "Search: send a name, e.g. johnsmith.cv\n"
+        "Add funds: /add 5 (amount in USD)\nTerms: /terms")
+
+
+async def terms(u: Update, c):
+    await u.message.reply_text(get("terms"))
 
 
 async def add(u: Update, c):
+    if msg := blocked(u.effective_user.id):
+        return await u.message.reply_text(msg)
     a = c.args
     if len(a) != 1 or not re.fullmatch(r"[1-9]\d{0,2}", a[0]):
-        return await u.message.reply_text("Aise bhejo: /add 5  (1 se 999 USD)")
-    usd_amt = int(a[0])
-    await u.message.reply_text(
-        f"${usd_amt} kaise add karoge?\nUPI rate: 1 USDT = ₹{UPI_RATE}",
-        reply_markup=KB([[Btn(f"UPI (₹{usd_amt * UPI_RATE})", callback_data=f"zap:{usd_amt}"),
-                          Btn("Crypto", callback_data=f"oxa:{usd_amt}")]]))
+        return await u.message.reply_text("Usage: /add 5 (1 to 999 USD)")
+    amt, rate = int(a[0]), int(get("rate"))
+    row = []
+    if get("upi") == "1":
+        row.append(Btn(f"UPI (₹{amt * rate})", callback_data=f"zap:{amt}"))
+    if get("crypto") == "1":
+        row.append(Btn("Crypto", callback_data=f"oxa:{amt}"))
+    if not row:
+        return await u.message.reply_text("Payments are currently disabled.")
+    await u.message.reply_text(f"How would you like to add ${amt}?", reply_markup=KB([row]))
 
 
 async def text(u: Update, c):
-    uid, msg = u.effective_user.id, u.message.text.strip().lower()
+    uid, raw = u.effective_user.id, u.message.text.strip()
+    if uid == OWNER and c.user_data.get("wait"):
+        return await admin_input(u, c, raw)
+    if msg := blocked(uid):
+        return await u.message.reply_text(msg)
+    balance(uid)
+    msg = raw.lower()
 
     if "@" in msg and c.user_data.get("domain"):
         if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", msg):
-            return await u.message.reply_text("Email sahi nahi hai, dobara bhejo.")
+            return await u.message.reply_text("Invalid email, please send it again.")
         c.user_data["email"] = msg
         return await u.message.reply_text(
-            f"Domain: {c.user_data['domain']}\nEmail: {msg}\nPrice: {usd(PRICE)}",
-            reply_markup=KB([[Btn("Order karo", callback_data="buy")]]))
+            f"Domain: {c.user_data['domain']}\nEmail: {msg}\nPrice: {usd(int(get('price')))}",
+            reply_markup=KB([[Btn("Place order", callback_data="buy")]]))
 
     name = msg.removesuffix(".cv")
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
-        return await u.message.reply_text("Sirf .cv naam bhejo, jaise rahulkumar.cv")
+        return await u.message.reply_text("Send a .cv name only, e.g. johnsmith.cv")
     domain = name + ".cv"
     free = await is_available(domain)
     if free is None:
-        return await u.message.reply_text("Abhi check nahi ho paya, thodi der mein try karo.")
+        return await u.message.reply_text("Could not check right now. Please try again shortly.")
     if not free:
-        return await u.message.reply_text(f"{domain} available nahi hai (taken ya premium).")
+        return await u.message.reply_text(f"{domain} is not available (taken or premium).")
     c.user_data.clear()
     c.user_data["domain"] = domain
     await u.message.reply_text(
-        f"{domain} available hai!\n$10 → {usd(PRICE)} (65% OFF, 1 saal)\n\n"
-        "Order ke liye apna email bhejo.")
+        f"{domain} is available!\nPrice: {usd(int(get('price')))} (1 year)\n\n"
+        "Send your email address to order.")
 
 
+# ---------- admin panel ----------
+def menu():
+    def flag(k):
+        return "ON" if get(k) == "1" else "OFF"
+
+    def b(label, key):
+        return Btn(label, callback_data=f"a:{key}")
+
+    return KB([
+        [b("📊 Stats", "stats"), b("📦 Orders", "orders")],
+        [b("➕ Add balance", "addbal"), b("➖ Deduct", "subbal")],
+        [b("👤 User info", "user"), b("💳 Payments", "pays")],
+        [b("🚫 Ban", "ban"), b("✅ Unban", "unban")],
+        [b("💲 Price", "price"), b("₹ UPI rate", "rate")],
+        [b("Max cost", "max_cost"), b("📝 Terms", "terms")],
+        [b(f"UPI: {flag('upi')}", "t_upi"), b(f"Crypto: {flag('crypto')}", "t_crypto")],
+        [b(f"Maintenance: {flag('maintenance')}", "t_maintenance")],
+        [b("📢 Broadcast", "cast"), b("💾 Backup", "backup")],
+    ])
+
+
+PROMPTS = {
+    "addbal": "Send: USER_ID AMOUNT  (e.g. 123456789 5.50)",
+    "subbal": "Send: USER_ID AMOUNT to deduct",
+    "user": "Send the user ID",
+    "ban": "Send the user ID to ban",
+    "unban": "Send the user ID to unban",
+    "price": "Send the new selling price in USD (e.g. 6.99)",
+    "rate": "Send the new INR rate per 1 USD (whole number)",
+    "max_cost": "Send the max NameSilo cost in USD you will accept",
+    "terms": "Send the new terms text",
+    "cast": "Send the broadcast message",
+}
+
+
+def cents_from(s):
+    if not re.fullmatch(r"\d{1,5}(\.\d{1,2})?", s):
+        return None
+    return round(float(s) * 100) or None
+
+
+async def admin(u: Update, c):
+    if u.effective_user.id != OWNER:
+        return
+    c.user_data.pop("wait", None)
+    c.user_data.pop("confirm", None)
+    await u.message.reply_text("Admin panel", reply_markup=menu())
+
+
+async def cancel(u: Update, c):
+    c.user_data.pop("wait", None)
+    c.user_data.pop("confirm", None)
+    await u.message.reply_text("Cancelled.")
+
+
+async def ask_confirm(u, c, data, question):
+    token = secrets.token_hex(3)
+    c.user_data["confirm"] = (token, data)
+    await u.message.reply_text(question, reply_markup=KB([[
+        Btn("Confirm", callback_data=f"a:yes-{token}"),
+        Btn("Cancel", callback_data="a:no")]]))
+
+
+async def admin_input(u, c, raw):
+    key = c.user_data.pop("wait")
+    reply = u.message.reply_text
+
+    if key in ("addbal", "subbal"):
+        parts = raw.split()
+        cents = cents_from(parts[1]) if len(parts) == 2 else None
+        if not cents or not re.fullmatch(r"\d{1,15}", parts[0]):
+            return await reply("Wrong format. Open /admin and try again.")
+        uid = int(parts[0])
+        row = one("SELECT bal FROM users WHERE id=?", uid)
+        if not row:
+            return await reply("User not found. They must /start the bot first.")
+        delta = cents if key == "addbal" else -cents
+        return await ask_confirm(u, c, ("bal", uid, delta),
+                                 f"User {uid}\nWallet: {usd(row[0])}\n"
+                                 f"Change: {'+' if delta > 0 else '-'}{usd(cents)}")
+    if key == "cast":
+        return await ask_confirm(u, c, ("cast", raw), f"Send this to all users?\n\n{raw[:3500]}")
+    if key in ("user", "ban", "unban"):
+        if not re.fullmatch(r"\d{1,15}", raw):
+            return await reply("Invalid user ID.")
+        uid = int(raw)
+        if key == "user":
+            row = one("SELECT bal FROM users WHERE id=?", uid)
+            if not row:
+                return await reply("User not found.")
+            orders = db.execute("SELECT id,domain,status FROM orders WHERE uid=? "
+                                "ORDER BY id DESC LIMIT 15", (uid,)).fetchall()
+            banned = "yes" if one("SELECT 1 FROM banned WHERE id=?", uid) else "no"
+            lines = [f"#{i} {d} - {s}" for i, d, s in orders]
+            return await reply(f"User {uid}\nWallet: {usd(row[0])}\nBanned: {banned}\n"
+                               + "\n".join(lines))
+        if uid == OWNER:
+            return await reply("You cannot ban yourself.")
+        with db:
+            db.execute("INSERT OR IGNORE INTO banned VALUES(?)" if key == "ban"
+                       else "DELETE FROM banned WHERE id=?", (uid,))
+        return await reply(f"User {uid} {key}ned.")
+    if key in ("price", "max_cost"):
+        cents = cents_from(raw)
+        if not cents:
+            return await reply("Invalid amount.")
+        put(key, cents)
+    elif key == "rate":
+        if not re.fullmatch(r"[1-9]\d{1,3}", raw):
+            return await reply("Invalid rate.")
+        put(key, raw)
+    elif key == "terms":
+        put(key, raw[:3500])
+    await reply("Saved.", reply_markup=menu())
+
+
+async def admin_button(q, c, key):
+    send = q.message.reply_text
+
+    if key in PROMPTS:
+        c.user_data["wait"] = key
+        return await send(PROMPTS[key] + "\n/cancel to stop")
+    if key.startswith("t_"):
+        k = key[2:]
+        put(k, "0" if get(k) == "1" else "1")
+        return await q.edit_message_reply_markup(menu())
+    if key == "no":
+        c.user_data.pop("confirm", None)
+        return await q.edit_message_text("Cancelled.")
+    if key.startswith("yes-"):
+        token, data = c.user_data.get("confirm", (None, None))
+        if token != key[4:]:
+            return await q.edit_message_text("This request has expired.")
+        c.user_data.pop("confirm")
+        if data[0] == "bal":
+            _, uid, delta = data
+            with db:
+                ok = db.execute("UPDATE users SET bal=bal+? WHERE id=? AND bal+?>=0",
+                                (delta, uid, delta)).rowcount
+                if ok:
+                    db.execute("INSERT INTO ledger(uid,cents) VALUES(?,?)", (uid, delta))
+            if not ok:
+                return await q.edit_message_text("Failed: insufficient wallet balance.")
+            await notify(c.bot, uid, f"Your wallet was updated by admin. Balance: {usd(balance(uid))}")
+            return await q.edit_message_text(f"Done. User {uid} wallet: {usd(balance(uid))}")
+        await q.edit_message_text("Broadcasting...")
+        sent = 0
+        for (uid,) in db.execute("SELECT id FROM users").fetchall():
+            sent += await notify(c.bot, uid, data[1])
+            await asyncio.sleep(0.05)
+        return await send(f"Broadcast sent to {sent} users.")
+    if key == "stats":
+        users, wallets = one("SELECT COUNT(*), COALESCE(SUM(bal),0) FROM users")
+        done, sales = one("SELECT COUNT(*), COALESCE(SUM(price),0) FROM orders "
+                          "WHERE status IN ('delivered','completed')")
+        pending = one("SELECT COUNT(*) FROM orders WHERE status='pending'")[0]
+        deposits = one("SELECT COALESCE(SUM(cents),0) FROM payments WHERE status='paid'")[0]
+        manual = one("SELECT COALESCE(SUM(cents),0) FROM ledger")[0]
+        return await send(f"Users: {users}\nWallet total: {usd(wallets)}\n"
+                          f"Gateway deposits: {usd(deposits)}\nManual adjustments: {usd(manual)}\n"
+                          f"Delivered orders: {done}\nSales: {usd(sales)}\nPending orders: {pending}")
+    if key == "orders":
+        rows = db.execute("SELECT id,uid,domain,email,status FROM orders "
+                          "WHERE status IN ('pending','delivered') ORDER BY id LIMIT 10").fetchall()
+        if not rows:
+            return await send("No open orders.")
+        for oid, uid, d, e, status in rows:
+            buttons = ([Btn("Success", callback_data=f"ook:{oid}"),
+                        Btn("Reject + Refund", callback_data=f"ono:{oid}")]
+                       if status == "pending" else
+                       [Btn("Mark completed", callback_data=f"odone:{oid}")])
+            await send(f"Order #{oid} ({status})\nUser: {uid}\nDomain: {d}\nEmail: {e}",
+                       reply_markup=KB([buttons]))
+        return
+    if key == "pays":
+        rows = db.execute("SELECT uid,gateway,cents,status,id FROM payments "
+                          "ORDER BY rowid DESC LIMIT 15").fetchall()
+        return await send("\n".join(f"{u} | {g} | {usd(a)} | {s} | {p}"
+                                    for u, g, a, s, p in rows) or "No payments yet.")
+    if key == "backup":
+        db.commit()
+        path = "/tmp/backup.db"
+        copy = sqlite3.connect(path)
+        db.backup(copy)
+        copy.close()
+        with open(path, "rb") as f:
+            await c.bot.send_document(OWNER, f, filename="backup.db")
+
+
+# ---------- buttons ----------
 async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     q = u.callback_query
     uid = q.from_user.id
     await q.answer()
     action, _, num = q.data.partition(":")
 
+    if action == "a":
+        if uid == OWNER:
+            await admin_button(q, c, num)
+        return
+
+    if action in ("zap", "oxa", "buy") and (msg := blocked(uid)):
+        return await c.bot.send_message(uid, msg)
+
     if action in ("zap", "oxa"):
+        if get("upi" if action == "zap" else "crypto") != "1":
+            return await q.edit_message_text("This payment method is disabled.")
         cents = int(num) * 100
-        inr = int(num) * UPI_RATE if action == "zap" else 0
+        inr = int(num) * int(get("rate")) if action == "zap" else 0
         pid = f"cv{uid}{secrets.token_hex(4)}"
         try:
             url, track = await create_payment(action, pid, cents, inr)
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
-            return await q.edit_message_text("Payment link nahi bana, thodi der mein try karo.")
+            return await q.edit_message_text("Could not create a payment link. Try again later.")
         balance(uid)
         with db:
             db.execute("INSERT INTO payments(id,uid,gateway,cents,inr,track) VALUES(?,?,?,?,?,?)",
                        (pid, uid, action, cents, inr, track))
         return await q.edit_message_text(
-            (f"₹{inr} pay karo. " if inr else "") + "Pay karne ke baad 'Check' dabao.",
+            (f"Pay ₹{inr}. " if inr else "") + "After paying, tap 'Check'.",
             reply_markup=KB([[Btn("Pay", url=url)], [Btn("Check", callback_data=f"chk:{pid}")]]))
 
     if action == "chk":
-        row = db.execute("SELECT gateway,track,cents,inr FROM payments "
-                         "WHERE id=? AND uid=? AND status='pending'", (num, uid)).fetchone()
+        row = one("SELECT gateway,track,cents,inr FROM payments "
+                  "WHERE id=? AND uid=? AND status='pending'", num, uid)
         if not row:
             return
         try:
@@ -165,70 +433,78 @@ async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
             paid = False
         if not paid:
-            return await c.bot.send_message(uid, "Payment abhi confirm nahi hua, thodi der baad Check dabao.")
+            return await c.bot.send_message(uid, "Payment not confirmed yet. Tap Check again shortly.")
         with db:
             ok = db.execute("UPDATE payments SET status='paid' WHERE id=? AND status='pending'",
                             (num,)).rowcount
             if ok:
                 db.execute("UPDATE users SET bal=bal+? WHERE id=?", (row[2], uid))
-        return await q.edit_message_text(f"Add ho gaya. Wallet: {usd(balance(uid))}")
+        return await q.edit_message_text(f"Funds added. Wallet: {usd(balance(uid))}")
 
     if action == "buy":
         d, e = c.user_data.get("domain"), c.user_data.get("email")
         if not d or not e:
-            return await q.edit_message_text("Dobara search karo.")
-        if db.execute("SELECT 1 FROM orders WHERE domain=? AND status!='rejected'", (d,)).fetchone():
-            return await q.edit_message_text("Is domain ka order pehle se hai.")
+            return await q.edit_message_text("Please search again.")
+        if one("SELECT 1 FROM orders WHERE domain=? AND status!='rejected'", d):
+            return await q.edit_message_text("An order for this domain already exists.")
+        price = int(get("price"))
         balance(uid)
         with db:
             paid = db.execute("UPDATE users SET bal=bal-? WHERE id=? AND bal>=?",
-                              (PRICE, uid, PRICE)).rowcount
+                              (price, uid, price)).rowcount
             if paid:
                 oid = db.execute("INSERT INTO orders(uid,domain,email,price) VALUES(?,?,?,?)",
-                                 (uid, d, e, PRICE)).lastrowid
+                                 (uid, d, e, price)).lastrowid
         if not paid:
-            return await c.bot.send_message(uid, "Balance kam hai. /add se paise add karo, phir button dabao.")
+            return await c.bot.send_message(uid, "Insufficient balance. Use /add, then tap the button again.")
         c.user_data.clear()
-        await c.bot.send_message(
-            OWNER, f"Order #{oid}\nDomain: {d}\nEmail: {e}\nPaid: {usd(PRICE)}\n"
-            "Buy + transfer karne ke baad Success dabao.",
-            reply_markup=KB([[Btn("Success", callback_data=f"ook:{oid}"),
-                              Btn("Reject + Refund", callback_data=f"ono:{oid}")]]))
-        return await q.edit_message_text(f"Order #{oid} lag gaya.")
+        await notify(c.bot, OWNER,
+                     f"Order #{oid}\nUser: {uid}\nDomain: {d}\nEmail: {e}\nPaid: {usd(price)}\n"
+                     "Buy and transfer the domain, then tap Success.",
+                     KB([[Btn("Success", callback_data=f"ook:{oid}"),
+                          Btn("Reject + Refund", callback_data=f"ono:{oid}")]]))
+        return await q.edit_message_text(f"Order #{oid} placed.")
 
     if action == "accept":
         with db:
             ok = db.execute("UPDATE orders SET status='completed' WHERE id=? AND uid=? AND status='delivered'",
                             (num, uid)).rowcount
         if ok:
-            await q.edit_message_text("Order complete. Dhanyavaad!")
-            await c.bot.send_message(OWNER, f"Order #{num}: buyer ne accept kar liya.")
+            await q.edit_message_text("Order complete. Thank you!")
+            await notify(c.bot, OWNER, f"Order #{num}: buyer accepted.")
         return
 
     if uid != OWNER:
         return
-    if action in ("ook", "ono"):
+    if action == "odone":
+        with db:
+            ok = db.execute("UPDATE orders SET status='completed' WHERE id=? AND status='delivered'",
+                            (num,)).rowcount
+        if not ok:
+            return
+    elif action in ("ook", "ono"):
         with db:
             ok = db.execute("UPDATE orders SET status=? WHERE id=? AND status='pending'",
                             ("delivered" if action == "ook" else "rejected", num)).rowcount
             if not ok:
                 return
-            user, d, e, price = db.execute(
-                "SELECT uid,domain,email,price FROM orders WHERE id=?", (num,)).fetchone()
+            user, d, e, price = one("SELECT uid,domain,email,price FROM orders WHERE id=?", num)
             if action == "ono":
                 db.execute("UPDATE users SET bal=bal+? WHERE id=?", (price, user))
         if action == "ook":
-            await c.bot.send_message(
-                user, f"{d} {e} par transfer kar diya hai. Email check karke accept karo.",
-                reply_markup=KB([[Btn("Mil gaya, Accept", callback_data=f"accept:{num}")]]))
+            await notify(c.bot, user, f"{d} has been transferred to {e}. Check your email, then accept.",
+                         KB([[Btn("Received, Accept", callback_data=f"accept:{num}")]]))
         else:
-            await c.bot.send_message(user, f"{d} ka order reject hua, {usd(price)} wallet mein wapas.")
+            await notify(c.bot, user, f"Your order for {d} was rejected. {usd(price)} refunded to your wallet.")
+    else:
+        return
     await q.edit_message_text(q.message.text + "\n\n✔ Done")
 
 
 app = Application.builder().token(TOKEN).build()
-app.add_handler(CommandHandler("start", start))
-app.add_handler(CommandHandler("add", add))
-app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text))
+for cmd, fn in (("start", start), ("add", add), ("terms", terms),
+                ("admin", admin), ("cancel", cancel)):
+    app.add_handler(CommandHandler(cmd, fn, filters=filters.ChatType.PRIVATE))
+app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, text))
 app.add_handler(CallbackQueryHandler(button))
 app.run_polling()
